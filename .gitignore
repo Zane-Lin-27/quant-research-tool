@@ -1,3 +1,10 @@
+# 本仓库只跟踪 quantlib/ 和 cli/, 其余目录 (dataset/research/dashboard/production 等) 一律不进 git
+/*
+!/.gitignore
+!/quantlib/
+!/cli/
+.DS_Store
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
