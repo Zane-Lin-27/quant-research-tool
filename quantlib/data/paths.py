@@ -34,6 +34,8 @@ DATASET_ROOT 由本文件位置推出 (<项目根>/dataset 的绝对路径), 从
         cyq/{_manifest.json, <yyyymmdd>.parquet.gzip}           筹码分布长表 [asset, date, price, chip] (350 日窗口)
         cyq_perf/{_manifest.json, <yyyymmdd>.parquet.gzip}      筹码汇总 (获利比例/成本分位/集中度/压力支撑峰), 由 cyq 派生
         cyq_disp/{_manifest.json, _state.npz, <yyyymmdd>.parquet.gzip}  处置调整筹码 (卖出按浮盈加权, 无窗口连续递推), 格式同 cyq
+        intraday_px/{_manifest.json, <yyyymmdd>.parquet.gzip}   上午执行时点价 (由 1min 派生, **不复权**, 2012-01-04 起);
+                                     load_adj_bar(columns=["adj_p1000", ...]) 读时乘 adj_bar 的 adj_factor
       feature/                     L2 raw 因子值 (tag 不是 label/filter 的因子)
         _registry.json
         <name>/{_manifest.json, data/}
@@ -184,6 +186,8 @@ CYQ_DIR = os.path.join(BASE_ROOT, "cyq")
 CYQ_PERF_DIR = os.path.join(BASE_ROOT, "cyq_perf")
 # 处置调整筹码 (quantlib.data.base.cyq_disp): 格式同 cyq, 另存递推状态 _state.npz
 CYQ_DISP_DIR = os.path.join(BASE_ROOT, "cyq_disp")
+# 上午执行时点价 (quantlib.data.base.intraday_px): 10:00 / 11:30 点价与均价, 不复权, 读时复权
+INTRADAY_PX_DIR = os.path.join(BASE_ROOT, "intraday_px")
 
 # ---- 因子注册表 (审计用快照, 覆盖所有层的因子) ----
 REGISTRY_PATH = os.path.join(FEATURE_ROOT, "_registry.json")

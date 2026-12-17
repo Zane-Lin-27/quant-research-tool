@@ -122,6 +122,55 @@ def test_compute_recipe_matches_manual():
     assert chk.groupby(["date", "sw_l1"])["z"].mean().abs().max() < 1e-5
 
 
+def test_compute_recipe_interact():
+    """interact: 源 (变换后) 池内分位 × 伙伴池内分位 ("-" 取负), 乘积再取分位, 再中性化; 空 interact 不改变已有配方的键。"""
+    frame, raw, dates = _synthetic()
+    start = dates[25].strftime("%Y%m%d")
+    rec = FactorRecipe("x_ma5_x_lowc", "x", transform="ma5", interact=("-c",))
+    out = mz.compute_recipe(frame, raw, rec, start)
+    d = frame.merge(raw, on=["asset", "date"])
+    d["f"] = apply_transform(d["x"], d["asset"], "ma5").astype("float32")
+    w = d[d["in_uni"] & (d["date"] >= dates[25])].reset_index(drop=True)
+    prod = w.groupby("date")["f"].rank(pct=True) * (-w["c"]).groupby(w["date"]).rank(pct=True)
+    w["p"] = prod.groupby(w["date"]).rank(pct=True).astype("float32")                # 乘积再取分位
+    manual = neutralize_frame(w, "p", ["lnmv"], group_col="sw_l1", winsorize="mad", standardize="zscore")
+    assert np.allclose(out["x_ma5_x_lowc"].to_numpy("float64"), manual.to_numpy("float32").astype("float64"), equal_nan=True)
+    assert rec.inputs() == ["x", "c"]
+    plain = FactorRecipe("k", "x", transform="ma5")
+    assert "interact" not in plain.processing() and plain.key() != rec.key()
+
+
+def test_compute_recipe_blend():
+    """blend: 源 (变换后) 与伙伴各自 池内分位 → 市值行业中性化 → z, 相加 (伙伴缺失记 0), 再走整套截面处理; 空 blend 不改键。"""
+    frame, raw, dates = _synthetic()
+    start = dates[25].strftime("%Y%m%d")
+    raw = raw.copy()
+    raw.loc[raw.index[::7], "c"] = np.nan                                            # 伙伴缺失 → 记 0
+    rec = FactorRecipe("x_ma5_plus_lowc", "x", transform="ma5", blend=("-c",), winsorize="none")
+    out = mz.compute_recipe(frame, raw, rec, start)
+    d = frame.merge(raw, on=["asset", "date"])
+    d["f"] = apply_transform(d["x"], d["asset"], "ma5").astype("float32")
+    w = d[d["in_uni"] & (d["date"] >= dates[25])].reset_index(drop=True)
+
+    def zz(v):
+        w["_r"] = v.groupby(w["date"]).rank(pct=True)
+        return neutralize_frame(w, "_r", ["lnmv"], group_col="sw_l1", standardize="zscore").to_numpy("float64")
+
+    w["s"] = (zz(w["f"].astype("float64")) + np.nan_to_num(zz(-w["c"]), nan=0.0)).astype("float32")
+    manual = neutralize_frame(w, "s", ["lnmv"], group_col="sw_l1", winsorize="none", standardize="zscore")
+    assert np.allclose(out["x_ma5_plus_lowc"].to_numpy("float64"), manual.to_numpy("float32").astype("float64"),
+                       equal_nan=True, atol=1e-5)
+    assert out["x_ma5_plus_lowc"].notna().sum() == w["f"].notna().sum()                # 只有源缺失才缺
+    assert rec.inputs() == ["x", "c"]
+    plain = FactorRecipe("k", "x", transform="ma5", winsorize="none")
+    assert "blend" not in plain.processing() and plain.key() != rec.key()
+    try:
+        FactorRecipe("bad", "x", interact=("c",), blend=("c",))
+        raise AssertionError("interact + blend 应报错")
+    except ValueError:
+        pass
+
+
 # ----------------------------------------------------------------------------- 真实数据 (临时缓存目录)
 def _has_data():
     return bool(mz._manifest("ROC_20")) and bool(mz._manifest("intraday_close_quantile"))

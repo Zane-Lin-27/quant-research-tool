@@ -50,8 +50,8 @@ DEFAULT_DATE_COL = "date"
 # 日频因子的输入面板 (原根目录 data_loader.prepare_dataset, 逻辑未改, 只换了路径常量):
 # bar ⋈ ratio ⋈ adj_factor ⋈ assets.list_date ⋈ st.type_name ⋈ suspend.suspend_type, 再复权。
 # adj_factor 取自 base/adj_bar (raw/equity/adjfactor 2026-11-21 退役, 两者逐位相同)。
-# ratio (daily_basic) 里面板用不到的列, 读的时候就不读
-_RATIO_UNUSED = {"close", "total_share", "float_share", "total_mv", "turnover_rate", "free_share"}
+# ratio (daily_basic) 里面板用不到的列, 读的时候就不读 (float_share / free_share 2026-12-05 起读: FREE_FLOAT_RATIO 要用)
+_RATIO_UNUSED = {"close", "total_share", "total_mv", "turnover_rate"}
 
 
 def _shard_columns(dirpath: str, start_date=None, end_date=None) -> List[str]:

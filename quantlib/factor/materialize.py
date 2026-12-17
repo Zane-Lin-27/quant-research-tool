@@ -145,6 +145,30 @@ def compute_recipe(frame: pd.DataFrame, raw: pd.DataFrame, recipe: FactorRecipe,
     keep = (d["in_uni"] & (d["date"] >= pd.Timestamp(start))).to_numpy()
     w = d.loc[keep, _KEYS + ["lnmv"] + ([recipe.group] if recipe.group else [])].reset_index(drop=True)
     w["_f"] = x.to_numpy()[keep]
+    if recipe.interact:                                            # 源分位 × 伙伴分位 (都在池内逐日取)
+        day = w["date"].to_numpy()
+        f = w["_f"].groupby(day).rank(pct=True)
+        for p in recipe.interact:
+            v = pd.Series(d[p.lstrip("-")].to_numpy("float64")[keep] * (-1.0 if p.startswith("-") else 1.0))
+            f = f * v.groupby(day).rank(pct=True)
+        # 乘积再取一次分位 (拉成均匀分布) 再中性化: 两个分位相乘严重右偏, 直接对市值回归会改变最高档成员
+        # (MF_LG_60_x_lowturn 全A D10 t 5.2 → 2.9, research/longside_pv/debug_recipe.py)
+        w["_f"] = f.groupby(day).rank(pct=True).to_numpy("float32")
+    if recipe.blend:                                               # 各成分 分位 → 市值行业中性化 → z, 再等权相加
+        day = w["date"].to_numpy()
+        base_x = ["lnmv"] if recipe.neutralize_size else []
+
+        def _z(v: pd.Series) -> np.ndarray:
+            w["_b"] = v.groupby(day).rank(pct=True).to_numpy("float64")
+            return neutralize_frame(w, "_b", base_x, group_col=recipe.group, winsorize="none",
+                                    standardize="zscore", min_count=recipe.min_count).to_numpy("float64")
+
+        tot = _z(w["_f"].astype("float64"))
+        for p in recipe.blend:
+            v = pd.Series(d[p.lstrip("-")].to_numpy("float64")[keep] * (-1.0 if p.startswith("-") else 1.0))
+            tot = tot + np.nan_to_num(_z(v), nan=0.0)
+        w["_f"] = tot.astype("float32")
+        w.drop(columns="_b", inplace=True)
     x_cols = ["lnmv"] if recipe.neutralize_size else []
     for c in recipe.controls:
         name = c.split(":", 1)[-1]
@@ -241,7 +265,7 @@ def _group_version(recipe: FactorRecipe) -> Optional[dict]:
 
 # 可以用 overrides 整批改的字段 = 配方的计算口径, 去掉身份 (name / source) 与元信息
 _OVERRIDABLE = ("transform", "log_offset", "winsorize", "winsor_n", "neutralize_size", "group", "controls",
-                "standardize", "min_count")
+                "interact", "blend", "standardize", "min_count")
 
 
 def _resolve(recipes, overrides: Optional[dict] = None) -> List[FactorRecipe]:

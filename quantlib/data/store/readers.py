@@ -31,7 +31,7 @@ import numpy as np
 import pandas as pd
 
 from quantlib.data.paths import (
-    ADJ_BAR_DIR, DAILY_CALENDAR_DIR, DATASET_ROOT, FUT_BAR_DIR, FUT_BASIC_PATH, FUT_HOLDING_DIR, FUT_MAPPING_DIR, FUT_PRODUCTS,
+    ADJ_BAR_DIR, DAILY_CALENDAR_DIR, INTRADAY_PX_DIR, DATASET_ROOT, FUT_BAR_DIR, FUT_BASIC_PATH, FUT_HOLDING_DIR, FUT_MAPPING_DIR, FUT_PRODUCTS,
     ETF_DIR, INDEX_CODES, OPT_BAR_DIR, OPT_BASIC_PATH, OPT_UNDERLYINGS,
     day_bounds, index_dir, legacy_path, locate_factor_root,
 )
@@ -42,7 +42,9 @@ from quantlib.data.store.sharded import (
     SHARD_SUFFIX,
     FactorMeta,
     FactorStore,
+    INTRADAY_ADJ_COLS,
     adj_bar_store,
+    intraday_px_store,
 )
 
 __all__ = ["load_factor", "load_factors", "load_adj_bar", "load_index", "load_futures", "load_options", "load_etf",
@@ -417,6 +419,8 @@ def load_adj_bar(
     columns: Optional[Sequence[str]] = None,
     adj_bar_dir: str = ADJ_BAR_DIR,
     max_workers: Optional[int] = None,
+    intraday_px_dir: str = INTRADAY_PX_DIR,
+    intraday_fallback: bool = True,
 ) -> pd.DataFrame:
     """
     读取复权行情面板 (回测/建模的默认取数入口).
@@ -431,11 +435,84 @@ def load_adj_bar(
         >>> px = load_adj_bar("20240101", columns=["adj_close", "adj_vwap"])
         >>> fac = load_factors(["ROC_5", "RV"], "20240101")
         >>> df = px.merge(fac, on=["asset", "date"], how="left")
+
+    上午执行时点价 (不在 adj_bar 里, 要在 columns 里点名): adj_p1000 / adj_p1130 / adj_v1000 / adj_v1130 /
+    adj_l1000 / adj_l1130, 从 dataset/base/intraday_px 读原价再乘 adj_bar 的 adj_factor (口径见
+    quantlib.data.base.intraday_px)。行以 adj_bar 为准 (左连)。
+
+    intraday_fallback=True (默认) 时缺分钟数据的 (票, 日) 退回日线价, 保证回测卖得掉:
+        adj_v1000 → adj_p1000 → adj_vwap,  adj_v1130 → adj_p1130 → adj_vwap,
+        adj_p1000 / adj_p1130 → adj_vwap,  adj_l1000 / adj_l1130 → adj_low
+    1min 从 2012-01-04 开始, 之前的日子全部是退回值。2012 年起非北交所退回比例超过 0.5% 会给警告
+    (北交所 2022-07-15 前没有 1min, 是已知缺口, 不计入); 逐列退回行数 (非北交所) 记在返回值的
+    attrs["intraday_fallback"], 北交所的在 attrs["intraday_fallback_bj"]。
     """
-    return adj_bar_store(data_dir=adj_bar_dir).read(
-        start_date=start_date,
-        end_date=end_date,
-        assets=assets,
-        columns=columns,
-        max_workers=max_workers,
-    )
+    want = list(columns) if columns is not None else None
+    intra = [c for c in (want or []) if c in INTRADAY_ADJ_COLS]
+    if not intra:
+        return adj_bar_store(data_dir=adj_bar_dir).read(
+            start_date=start_date,
+            end_date=end_date,
+            assets=assets,
+            columns=columns,
+            max_workers=max_workers,
+        )
+    return _load_adj_bar_intraday(start_date, end_date, assets, want, intra, adj_bar_dir, max_workers,
+                                  intraday_px_dir, intraday_fallback)
+
+
+# 退回链: 复权列 → 依次尝试的列 (intraday 列用其原价 × adj_factor, 其余取 adj_bar)
+_INTRADAY_FALLBACK = {
+    "adj_v1000": ("adj_p1000", "adj_vwap"), "adj_v1130": ("adj_p1130", "adj_vwap"),
+    "adj_p1000": ("adj_vwap",), "adj_p1130": ("adj_vwap",),
+    "adj_l1000": ("adj_low",), "adj_l1130": ("adj_low",),
+}
+_INTRADAY_FIRST_DAY = pd.Timestamp("2012-01-04")
+
+
+def _load_adj_bar_intraday(start_date, end_date, assets, want, intra, adj_bar_dir, max_workers,
+                           intraday_px_dir, fallback) -> pd.DataFrame:
+    keys = [DEFAULT_ASSET_COL, DEFAULT_DATE_COL]
+    chain = {c: (_INTRADAY_FALLBACK[c] if fallback else ()) for c in intra}
+    used = set(intra) | {f for c in intra for f in chain[c]}
+    raw_cols = sorted({INTRADAY_ADJ_COLS[c] for c in used if c in INTRADAY_ADJ_COLS})
+    bar_cols = list(dict.fromkeys([c for c in want if c not in INTRADAY_ADJ_COLS and c not in keys]
+                                  + [c for c in used if c not in INTRADAY_ADJ_COLS] + ["adj_factor"]))
+    px = adj_bar_store(data_dir=adj_bar_dir).read(start_date=start_date, end_date=end_date, assets=assets,
+                                                  columns=bar_cols, max_workers=max_workers)
+    raw = intraday_px_store(intraday_px_dir).read(start_date=start_date, end_date=end_date, assets=assets,
+                                                  columns=raw_cols, max_workers=max_workers)
+    px = px.merge(raw, on=keys, how="left") if len(raw) else px.assign(**{c: np.nan for c in raw_cols})
+    f = px["adj_factor"].to_numpy("float64")
+    adj = {c: (px[INTRADAY_ADJ_COLS[c]].to_numpy("float64") * f).astype("float32")
+           for c in used if c in INTRADAY_ADJ_COLS}
+    counts = {}
+    late = px[DEFAULT_DATE_COL].to_numpy() >= np.datetime64(_INTRADAY_FIRST_DAY)
+    # 北交所 1min 是已知缺口 (2022-07-15 前没有), 不计入警告阈值, 单独报
+    bj = px[DEFAULT_ASSET_COL].astype(str).str.endswith(".BJ").to_numpy()
+    n_bj = 0
+    for c in intra:
+        v = adj[c].copy()
+        miss = np.isnan(v)
+        n_late = int((miss & late & ~bj).sum())
+        n_bj = max(n_bj, int((miss & late & bj).sum()))
+        for fb in chain[c]:
+            if not miss.any():
+                break
+            src = adj[fb] if fb in adj else px[fb].to_numpy("float32")
+            v[miss] = src[miss]
+            miss = np.isnan(v)
+        if chain[c]:
+            counts[c] = n_late
+        px[c] = v
+    out = px[[*keys, *[c for c in want if c not in keys]]].copy()
+    out.attrs["intraday_fallback"] = counts
+    out.attrs["intraday_fallback_bj"] = n_bj
+    n_late = int((late & ~bj).sum())
+    worst = max(counts.values(), default=0)
+    if n_late and worst > 0.005 * n_late:
+        import warnings
+        warnings.warn(f"[load_adj_bar] 2012 年起非北交所有 {worst:,}/{n_late:,} 行 ({worst / n_late:.1%}) 缺上午时点价, "
+                      f"已退回日线价 (逐列: {counts}; 北交所另有 {n_bj:,} 行); intraday_px 是不是还没更新?",
+                      stacklevel=3)
+    return out

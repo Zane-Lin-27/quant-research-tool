@@ -38,6 +38,9 @@ ExecutionSpec.label(N) 把周期换成 LabelSpec (canonical 名如 fwd_open1_clo
                    N>=2 时 close(T+N)
     close2close_t1 close(T+1) → close(T+2)   暴露 1.0 天   收盘价成交, 延迟一天
     close2close    close(T)  → close(T+1)    **不可成交**, 仅供对照
+    p1000 / p1130  10:00 / 11:30 点价同时点买卖           暴露 1.0 天   (dataset/base/intraday_px, 2012 起)
+    v1000 / v1130  09:30→10:00 / 09:30→11:30 均价买卖     暴露 1.0 天
+    open2p1000     open(T+1) → p1000(T+2)    暴露 1.125 天; open2p1130 / open2v1000 / open2v1130 同理
 
 旧名 close2open_5/20、vwap2open_5/10 是 close/vwap(T+N+1) / open(T+1), 即
 open2close / open2vwap 口径的 periods=N+1, 不是 periods=N。旧名与 canonical
@@ -169,8 +172,9 @@ def attach_labels(
     reach = max(LabelSpec.parse(n).exit_offset for n in missing)   # 最远用到 T + entry_lag + horizon
     cal = trading_calendar(dates.min().strftime("%Y%m%d"))
     k = min(cal.searchsorted(dates.max()) + reach, len(cal) - 1)
+    cols = sorted({c for n in missing for c in LabelSpec.parse(n).price_cols()})
     px = load_adj_bar(dates.min().strftime("%Y%m%d"), cal[k].strftime("%Y%m%d"),
-                      assets=data[asset_col].unique().tolist(), columns=["adj_open", "adj_close", "adj_vwap"]
+                      assets=data[asset_col].unique().tolist(), columns=cols
                       ).rename(columns={"asset": asset_col, "date": time_col})
     arrs = label_arrays(px, missing, asset_col, time_col)
     lab = px[[asset_col, time_col]].reset_index(drop=True)
@@ -207,7 +211,7 @@ def forward_returns(
     df = data.sort_values([asset_col, time_col]).reset_index(drop=True)
     labels = {int(p): spec.label(p) for p in periods}
     if tradable_entry:
-        df = attach_entry_fields(df, asset_col, time_col)
+        df = attach_entry_fields(df, asset_col, time_col, entry_prices=[spec.entry_price])
     arrs = label_arrays(df, list(labels.values()), asset_col, time_col,
                         tradable_entry=tradable_entry, assume_sorted=True)
     out = {p: arrs[lab.name] for p, lab in labels.items()}

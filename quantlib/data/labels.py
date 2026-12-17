@@ -52,6 +52,8 @@ horizon 是**建仓 bar 与平仓 bar 之间的 bar 数**, 不是 ExecutionSpec 
          adj_close 建仓: close >= 涨停价
          adj_vwap  建仓: low   >= 涨停价 (全天封死才算买不到; 盘中开板的票按
                          vwap 能成交一部分, 不剔)
+         adj_p1000 / adj_p1130 建仓: 该时点价 >= 涨停价
+         adj_v1000 / adj_v1130 建仓: 窗口最低价 adj_l1000 / adj_l1130 >= 涨停价 (同 vwap 的道理)
 
 涨停价没有现成数据, 按 round(昨收 × (1 + 涨跌幅), 2) 现推, 涨跌幅:
     .BJ                         30%
@@ -77,7 +79,7 @@ import pandas as pd
 from quantlib.data.paths import SHARD_SUFFIX, ST_DIR
 
 __all__ = [
-    "ExecutionSpec", "EXECUTIONS", "LabelSpec", "LABEL_ALIASES", "PRICE_COLS", "resolve_label",
+    "ExecutionSpec", "EXECUTIONS", "LabelSpec", "LABEL_ALIASES", "PRICE_COLS", "intraday_pos", "resolve_label",
     "forward_returns", "label_arrays", "execution_returns", "shift_within",
     "ENTRY_FIELDS", "attach_entry_fields", "entry_blocked", "limit_up_pct",
 ]
@@ -86,17 +88,36 @@ __all__ = [
 # =============================================================================
 #  1. 成交口径与 label 定义
 # =============================================================================
-_INTRADAY_ORDER = {"adj_open": 0, "adj_vwap": 1, "adj_close": 2}
-PRICE_COLS = tuple(_INTRADAY_ORDER)
+# 各成交价在一天里的位置 (开盘 0 → 收盘 1), 用于先后判断与暴露天数。均价取窗口中点:
+#   adj_v1000 = 09:30–10:00 均价 → 15/240;  adj_v1130 = 09:30–11:30 均价 → 60/240;  全天均价 adj_vwap → 0.5
+#   adj_p1000 / adj_p1130 是 10:00 / 11:30 点价 → 30/240 / 120/240 (上午收盘恰好是交易时间的一半)
+# 上午时点价来自 dataset/base/intraday_px (load_adj_bar 认这些列名), 2012-01-04 起有值。
+_INTRADAY_POS = {
+    "adj_open": 0.0,
+    "adj_v1000": 15 / 240,
+    "adj_p1000": 30 / 240,
+    "adj_v1130": 60 / 240,
+    "adj_vwap": 0.5,
+    "adj_p1130": 120 / 240,
+    "adj_close": 1.0,
+}
+PRICE_COLS = tuple(_INTRADAY_POS)
 
-_SHORT = {"adj_open": "open", "adj_vwap": "vwap", "adj_close": "close"}
+_SHORT = {c: c[len("adj_"):] for c in _INTRADAY_POS}
 _LONG = {v: k for k, v in _SHORT.items()}
-_NAME_RE = re.compile(r"^fwd_(open|vwap|close)(\d+)_(open|vwap|close)_h(\d+)$")
+_ALT = "|".join(sorted(_LONG, key=len, reverse=True))
+_NAME_RE = re.compile(rf"^fwd_({_ALT})(\d+)_({_ALT})_h(\d+)$")
 
 
 def _check_price(f: str) -> None:
-    if f not in _INTRADAY_ORDER:
-        raise ValueError(f"不支持的价格字段: {f}, 可选 {sorted(_INTRADAY_ORDER)}")
+    if f not in _INTRADAY_POS:
+        raise ValueError(f"不支持的价格字段: {f}, 可选 {sorted(_INTRADAY_POS)}")
+
+
+def intraday_pos(f: str) -> float:
+    """成交价在一天里的位置 (开盘 0, 收盘 1)."""
+    _check_price(f)
+    return _INTRADAY_POS[f]
 
 
 # =============================================================================
@@ -135,16 +156,15 @@ class LabelSpec:
 
     @property
     def exposure_days(self) -> float:
-        """实际市场暴露天数 = bar 差 + 日内位置差 / 2 (open=0, vwap=0.5, close=1)."""
-        half = (_INTRADAY_ORDER[self.exit_price] - _INTRADAY_ORDER[self.entry_price]) / 2.0
-        return self.horizon + half
+        """实际市场暴露天数 = bar 差 + 日内位置差 (open=0, p1000=0.125, vwap=0.5, close=1, 见 _INTRADAY_POS)."""
+        return self.horizon + _INTRADAY_POS[self.exit_price] - _INTRADAY_POS[self.entry_price]
 
     @property
     def tradable(self) -> bool:
         """信号 T 日收盘后才可见: entry_lag=0 只有用收盘前的价格建仓才算可成交."""
         if self.entry_lag >= 1:
             return True
-        return _INTRADAY_ORDER[self.entry_price] < _INTRADAY_ORDER["adj_close"]
+        return _INTRADAY_POS[self.entry_price] < _INTRADAY_POS["adj_close"]
 
     def price_cols(self) -> List[str]:
         return sorted({self.entry_price, self.exit_price})
@@ -200,7 +220,8 @@ class ExecutionSpec:
     """一次完整买卖的价格口径.
 
     Args:
-        entry_price: 建仓用价格列, 取值 adj_open / adj_vwap / adj_close
+        entry_price: 建仓用价格列, 取值见 PRICE_COLS: adj_open / adj_vwap / adj_close,
+                     上午时点 adj_p1000 / adj_p1130 (点价) / adj_v1000 / adj_v1130 (开盘到该时点均价)
         exit_price:  平仓用价格列, 同上
         entry_lag:   信号日 T 之后第几个交易日建仓。1 = T+1 (可成交);
                      0 = 信号当日 (拿不到, 只有 close2close 这种对照口径才用)
@@ -231,12 +252,16 @@ class ExecutionSpec:
         """
         if self.entry_lag >= 1:
             return True
-        return _INTRADAY_ORDER[self.entry_price] < _INTRADAY_ORDER["adj_close"]
+        return _INTRADAY_POS[self.entry_price] < _INTRADAY_POS["adj_close"]
 
     @property
     def exit_gap(self) -> int:
-        """卖出价在日内晚于买入价时, 卖出 bar 少推一根 (open→close 的 N 日落在 T+N)."""
-        return 1 if _INTRADAY_ORDER[self.exit_price] > _INTRADAY_ORDER[self.entry_price] else 0
+        """卖出价在日内晚于买入价时, 卖出 bar 少推一根 (open→close 的 N 日落在 T+N).
+
+        同一规则也管上午时点价: open→p1000 的 5D 是 T+1 开盘 → T+5 10:00, 暴露 4.125 天
+        (与 open→vwap 的 5D = 4.5 天同理), 跨口径比较 IR 时按 exposure_days 年化。
+        """
+        return 1 if _INTRADAY_POS[self.exit_price] > _INTRADAY_POS[self.entry_price] else 0
 
     def exit_offset(self, periods: int) -> int:
         """持有 N 日时卖出 bar 相对信号日 T 的偏移.
@@ -255,11 +280,10 @@ class ExecutionSpec:
 
         open→open 差 1 根 = 1.0 天; open→close 差 1 根 = 2.0 天 (当天下午 + 隔夜 +
         次日全天); open→vwap 差 1 根 = 1.5 天。同为 `_1` 后缀的四个落库 label
-        暴露分别是 1.0 / 1.0 / 2.0 / 1.5 天, 别混着年化。
+        暴露分别是 1.0 / 1.0 / 2.0 / 1.5 天, 别混着年化。日内位置见 _INTRADAY_POS。
         """
         bars = self.exit_offset(periods) - self.entry_lag
-        half = (_INTRADAY_ORDER[self.exit_price] - _INTRADAY_ORDER[self.entry_price]) / 2.0
-        return bars + half
+        return bars + _INTRADAY_POS[self.exit_price] - _INTRADAY_POS[self.entry_price]
 
     def is_same_bar(self, periods: int = 1) -> bool:
         """自然口径下是否会落成同日回转 (被 t_plus 顶开过)."""
@@ -314,6 +338,18 @@ EXECUTIONS: Dict[str, ExecutionSpec] = {
     "open2close": ExecutionSpec("adj_open", "adj_close", 1, "open2close"),
     "open2vwap": ExecutionSpec("adj_open", "adj_vwap", 1, "open2vwap"),
     "close2close_t1": ExecutionSpec("adj_close", "adj_close", 1, "close2close_t1"),
+    # 上午时点 (dataset/base/intraday_px, 2012-01-04 起; 之前 load_adj_bar 退回全天均价)。
+    # 同一时点买卖: 卖票的钱当场回来、当场买新票, 资金自给, 组合回测用这组。
+    "p1000": ExecutionSpec("adj_p1000", "adj_p1000", 1, "p1000"),          # 10:00 点价买卖
+    "p1130": ExecutionSpec("adj_p1130", "adj_p1130", 1, "p1130"),          # 上午收盘 (11:30) 点价买卖
+    "v1000": ExecutionSpec("adj_v1000", "adj_v1000", 1, "v1000"),          # 前 30 分钟均价买卖
+    "v1130": ExecutionSpec("adj_v1130", "adj_v1130", 1, "v1130"),          # 整个上午均价买卖
+    # 开盘买、上午卖: 因子分析 / label 没问题; 组合回测调仓日开盘就用了上午才回来的钱 (敞口 1+换手),
+    # 引擎会给警告 —— 与 open2close / open2vwap 同一个问题, 只是重叠时间短
+    "open2p1000": ExecutionSpec("adj_open", "adj_p1000", 1, "open2p1000"),
+    "open2p1130": ExecutionSpec("adj_open", "adj_p1130", 1, "open2p1130"),
+    "open2v1000": ExecutionSpec("adj_open", "adj_v1000", 1, "open2v1000"),
+    "open2v1130": ExecutionSpec("adj_open", "adj_v1130", 1, "open2v1130"),
     # 原框架默认口径: T 日收盘出信号又用 T 日收盘价成交, 留着只为做对照
     "close2close": ExecutionSpec("adj_close", "adj_close", 0, "close2close"),
 }
@@ -507,7 +543,10 @@ def execution_returns(
 ENTRY_FIELDS = ("adj_pre_close", "adj_factor", "adj_low", "amount")
 
 _CHINEXT_20PCT_FROM = np.datetime64("2020-08-24")
-_LIMIT_PRICE_COL = {"adj_open": "adj_open", "adj_close": "adj_close", "adj_vwap": "adj_low"}
+# 建仓价 → 判断"涨停买不进"用的价格列: 点价看自己, 均价看窗口最低价 (整段封死才算买不到)
+_LIMIT_PRICE_COL = {"adj_open": "adj_open", "adj_close": "adj_close", "adj_vwap": "adj_low",
+                    "adj_p1000": "adj_p1000", "adj_p1130": "adj_p1130",
+                    "adj_v1000": "adj_l1000", "adj_v1130": "adj_l1130"}
 
 
 def limit_up_pct(assets, dates, is_st=None) -> np.ndarray:
@@ -591,15 +630,20 @@ def attach_entry_fields(
     data: pd.DataFrame,
     asset_col: str = "asset",
     time_col: str = "date",
+    entry_prices: Sequence[str] = (),
 ) -> pd.DataFrame:
-    """补齐 tradable_entry 需要的列: adj_bar 里的 ENTRY_FIELDS + ST 标记 is_st."""
+    """补齐 tradable_entry 需要的列: adj_bar 里的 ENTRY_FIELDS + ST 标记 is_st.
+
+    entry_prices: 建仓价列; 按它们判断涨停用的列 (_LIMIT_PRICE_COL, 如上午均价对应的窗口最低价) 一并补上。
+    """
     from quantlib.data.store import load_adj_bar
 
     out = data.copy()
     out[time_col] = pd.to_datetime(out[time_col])
     sd = out[time_col].min().strftime("%Y%m%d")
     ed = out[time_col].max().strftime("%Y%m%d")
-    missing = [c for c in ENTRY_FIELDS if c not in out.columns]
+    fields = list(dict.fromkeys([*ENTRY_FIELDS, *(_LIMIT_PRICE_COL[p] for p in entry_prices)]))
+    missing = [c for c in fields if c not in out.columns]
     if missing:
         px = load_adj_bar(sd, ed, assets=out[asset_col].unique().tolist(), columns=missing)
         px = px.rename(columns={"asset": asset_col, "date": time_col})

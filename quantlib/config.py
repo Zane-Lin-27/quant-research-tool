@@ -2,6 +2,10 @@ import os
 
 proj_folder = "/Users/zane/Projects/quant_tools"
 
+# 交易成本 (2026-12-08 起所有回测 / 看板统一): 双边万2.5 = 买入、卖出各收 0.025%, 一个来回 0.05%。
+# 用法: 成本 = COST_SIDE × Σ|Δ权重| (买和卖都算); 引擎 commission 默认 [COST_SIDE, COST_SIDE]。
+COST_SIDE = 0.00025
+
 # tushare token 不写进代码: 一律从环境变量 TUSHARE_TOKEN 读 (在 ~/.zshenv 里 export, 所有 zsh 进程都能拿到)。
 TUSHARE_TOKEN_ENV = "TUSHARE_TOKEN"
 

@@ -25,6 +25,9 @@
 换成 1min 后数值比 15min 大一个量级 (bar 多了 ~15 倍)。因此 2026-09 从 15min
 切到 1min 时, 全部日内因子都必须 --rebuild 重算, 不能在旧值上做增量。
 """
+from typing import Optional
+
+import numba as nb
 import numpy as np
 import pandas as pd
 
@@ -645,3 +648,331 @@ def _f_jump_flag(bars, ctx):
 ))
 def _f_jump_avj_first(bars, ctx):
     return jump_day(ctx)["jump_avj_first"].dropna()
+
+
+# =============================================================================
+#  日内 5 分钟上跳 (research/jump_mom, 2026-12-05 入库): 日频 JU_20 (factors_daily) 对它做 20 日累加
+# =============================================================================
+# 只用非 BJ、当天 241 根 bar 齐全、收盘价全 > 0、前收 > 0、日线有成交的票 (下称有效票):
+#   价格网格 = 09:30 bar 收盘 (≈开盘价) → 09:35, 09:40 … 11:30, 13:05 … 15:00 的 bar 收盘 (49 点, 48 个 5 分钟对数收益)
+#   超额 r_x = 每根 5 分钟收益 − 当根有效票等权均值; 隔夜超额 = ln(09:30 价 / 前收) − 有效票均值
+#   季节项 f_m = 当根有效票 min(|r_x|, 99 分位) 的均值, 归一到均值 1; y = r_x / f_m
+#   σ = sqrt(π/2 · mean|y_m||y_{m−1}|) (当天 bipower), 下限 = 有效票 σ 中位数 × 0.5; |y / σ| ≥ 4 为跳跃 bar
+#   jump_up_5m = 跳跃 bar 里 r_x > 0 的超额收益之和 (没有上跳 = 0)
+#   清洗: |隔夜超额| > 0.25 或 |日内超额| > 0.25 (上市初期无涨跌幅限制) 的票日为空
+# 研究里同口径: 跳跃部分 (上 + 下) 强反转且几乎全是上跳, 下跳反而延续; 连续部分 2021 后无效。
+JUMP5_GRID = np.r_[np.arange(0, 121, 5), np.arange(125, MINUTE_SLOTS, 5)]
+JUMP5_Z, JUMP5_SIG_FLOOR, JUMP5_CLEAN = 4.0, 0.5, 0.25
+
+
+def jump5_components(close: np.ndarray, pre: np.ndarray, ok: np.ndarray) -> pd.DataFrame:
+    """close: (资产, 241) 1min 收盘; pre: 前收; ok: 有效票。返回各行 [ON, J, C, JU, JD, NJ] (无效行 NaN), 不做清洗。"""
+    P = np.asarray(close, dtype="float64")[:, JUMP5_GRID]
+    pre = np.asarray(pre, dtype="float64")
+    ok = np.asarray(ok, dtype=bool) & (P > 0).all(1) & (pre > 0)
+    out = pd.DataFrame(np.nan, index=np.arange(len(P)), columns=["ON", "J", "C", "JU", "JD", "NJ"])
+    if ok.sum() < 100:
+        return out
+    with np.errstate(divide="ignore", invalid="ignore"):
+        r = np.log(P[:, 1:] / P[:, :-1])
+        on = np.log(P[:, 0] / pre)
+    r[~ok], on[~ok] = np.nan, np.nan
+    rx = r - np.nanmean(r, axis=0)
+    onx = on - np.nanmean(on)
+    a = np.abs(rx[ok])
+    fm = np.nanmean(np.minimum(a, np.nanpercentile(a, 99, axis=0)), axis=0)
+    fm /= fm.mean()
+    y = rx / fm
+    with np.errstate(invalid="ignore"):
+        sig = np.sqrt(np.pi / 2 * np.nanmean(np.abs(y[ok, 1:]) * np.abs(y[ok, :-1]), axis=1))
+    sig_all = np.full(len(P), np.nan)
+    sig_all[ok] = np.maximum(sig, JUMP5_SIG_FLOOR * np.nanmedian(sig))
+    with np.errstate(invalid="ignore"):
+        jump = np.abs(y / sig_all[:, None]) >= JUMP5_Z
+    out.loc[ok, "ON"] = onx[ok]
+    out.loc[ok, "J"] = np.where(jump, rx, 0.0).sum(1)[ok]
+    out.loc[ok, "C"] = np.where(jump, 0.0, rx).sum(1)[ok]
+    out.loc[ok, "JU"] = np.where(jump & (rx > 0), rx, 0.0).sum(1)[ok]
+    out.loc[ok, "JD"] = np.where(jump & (rx < 0), rx, 0.0).sum(1)[ok]
+    out.loc[ok, "NJ"] = jump.sum(1)[ok]
+    return out
+
+
+@FactorRegistry.register(FactorMeta(
+    name="jump_up_5m", version="1.0", source=SOURCE_1MIN,
+    dependencies=["close", "bar.pre_close", "bar.vol"], lookback=0,
+    description="当天 5 分钟超额上跳收益之和 (季节项 + 当天 bipower, |z|≥4 记跳跃; 没有上跳 = 0); "
+                "隔夜或日内超额绝对值 > 0.25 的票日为空; 非 BJ",
+    tags=["intraday", "jump"],
+))
+def _f_jump_up_5m(bars, ctx):
+    mm = ctx.minute_matrix("close")
+    assets = mm.assets
+    C = mm.align(assets)
+    bar = ctx.daily_bar(("pre_close", "vol")).reindex(assets)
+    ok = (~assets.str.endswith(".BJ") & np.isfinite(C).all(1) & (bar["vol"].to_numpy("float64") > 0))
+    comp = jump5_components(C, bar["pre_close"].to_numpy("float64"), ok)
+    v = comp["JU"].to_numpy()
+    bad = (np.abs(comp["ON"].to_numpy()) > JUMP5_CLEAN) | (np.abs((comp["J"] + comp["C"]).to_numpy()) > JUMP5_CLEAN)
+    v = np.where(bad, np.nan, v)
+    return pd.Series(v, index=pd.Index(assets, name=ctx.asset_col)).dropna()
+
+
+# =============================================================================
+#  聪明价格冲击 smart_impact_10 (research/smart_impact 的 Q_abs, 2026-12-01 入库)
+# =============================================================================
+# 窗口 = 含当日的 10 个交易日 (按交易日历), 有成交 ≥ 7 天且当日有成交才出值; 非 BJ; 某天要 241 个分钟槽齐全才算数。
+# 分钟量 ÷ adj_factor 折成复权量 (amount 不变), 所以窗口跨除权日可比。
+#   1) S = |r| / 复权量^0.25 (r = 对上一分钟收盘的涨跌幅, 不跨日, 09:30 记 0; 无成交的分钟不参与)。
+#      S > 0 的分钟按 S 降序 (并列按时间先后) 累加复权量, 到首次 ≥ 窗口总量 20% 为止 = 候选分钟;
+#      S > 0 的分钟凑不满 20% (一字板等没有价格变动的窗口) → NaN, 否则候选只由排序的偶然次序决定。
+#   2) D = 后 5 分钟收益 − 前 5 分钟收益 (都不含本分钟, 不跨日, 午休连续, 日首尾截断);
+#      留 |D| ≥ 候选中位数的一半 (研报没披露阈值和符号: 中位数同复现报告, 取绝对值是本库的选择)。
+#   3) Q = 入选分钟 VWAP / 全部分钟 VWAP, 低 = 好。
+# 回看读的是原始 1min 分片: 补抓某天分片后, 那天及其后 9 个交易日都要 --rebuild。
+SI_WINDOW, SI_MIN_DAYS = 10, 7
+SI_SHARE = 0.20
+SI_SIDE = 5                # 前后各看几分钟
+SI_MIN_MINUTES = 200       # 窗口内有成交的分钟下限
+_SI_CHUNK = 1000
+
+
+# 更新器按天开线程池, 这里只能 nogil 单线程, 不能 parallel=True (并发进入并行核会崩)
+@nb.njit(cache=True, nogil=True)
+def _smart_impact_kernel(close, vol, amount, af, min_days, share, side, min_minutes):
+    """close / vol / amount: (天, 资产, 分钟槽) float32, 按时间升序, 最后一天是当日; af: (天, 资产) 复权因子。"""
+    n_day, n, T = close.shape
+    out = np.full(n, np.nan)
+    size = n_day * T
+    p = np.empty(size, np.float64)
+    s, v, a = np.empty(size, np.float32), np.empty(size, np.float32), np.empty(size, np.float32)
+    for g in range(n):
+        days, today = 0, False
+        for w in range(n_day):
+            f = af[w, g]
+            good = np.isfinite(f) and f > 0
+            day_vol = 0.0
+            for t in range(T):
+                if not (np.isfinite(close[w, g, t]) and np.isfinite(vol[w, g, t]) and np.isfinite(amount[w, g, t])):
+                    good = False
+                    break
+                day_vol += vol[w, g, t]
+            if not (good and day_vol > 0):
+                continue
+            b = days * T                                        # 有效天依次紧排, 仍是时间顺序, 槽号 = 下标 % T
+            for t in range(T):
+                i = b + t
+                p[i] = np.rint(np.float64(close[w, g, t]) * 100.0) / 100.0      # 分钟矩阵是 float32, 按分还原
+                q = np.float64(vol[w, g, t]) / f
+                v[i], a[i] = q, amount[w, g, t]
+                r = p[i] / p[i - 1] - 1.0 if t > 0 else 0.0
+                s[i] = abs(r) / np.sqrt(np.sqrt(q)) if q > 0 else np.nan        # q^0.25
+            days += 1
+            today = w == n_day - 1
+        if not today or days < min_days:
+            continue
+        ok = np.flatnonzero(np.isfinite(s[:days * T]))
+        if len(ok) < min_minutes:
+            continue
+        tv, ta, pv = 0.0, 0.0, 0.0
+        for i in ok:
+            tv += v[i]
+            ta += a[i]
+            if s[i] > 0:
+                pv += v[i]
+        if not (tv > 0 and ta > 0) or pv < share * tv:
+            continue
+        pos = ok[s[ok] > 0]
+        order = pos[np.argsort(-s[pos], kind="mergesort")]      # 稳定排序: 并列按时间先后
+        cum, m = 0.0, 0
+        while m < len(order) and cum < share * tv:
+            cum += v[order[m]]
+            m += 1
+        ad = np.empty(m, np.float32)
+        for j in range(m):
+            i = order[j]
+            t = i % T
+            b = i - t
+            pre = p[b + max(t - 1, 0)] / p[b + max(t - 1 - side, 0)] - 1.0
+            post = p[b + min(t + side, T - 1)] / p[i] - 1.0
+            ad[j] = abs(post - pre)
+        thr = np.median(ad)
+        sv, sa = 0.0, 0.0
+        for j in range(m):
+            if ad[j] >= thr:
+                sv += v[order[j]]
+                sa += a[order[j]]
+        if sv > 0:
+            out[g] = sa / sv / (ta / tv)
+    return out
+
+
+@FactorRegistry.register(FactorMeta(
+    name="smart_impact_10", version="1.0", source=SOURCE_1MIN,
+    dependencies=["close", "vol", "amount", "adj_bar.adj_factor"], lookback=SI_WINDOW - 1,
+    description="聪明价格冲击: 10 日窗口按 |r|/复权量^0.25 降序取前 20% 成交量的分钟, 留 |后5分收益−前5分收益| ≥ 中位数的一半, "
+                "其 VWAP / 全部 VWAP; 有成交 ≥ 7 天, 非 BJ。负向 (低 = 好)",
+    tags=["intraday", "price_volume", "pressure"],
+))
+def _f_smart_impact_10(bars, ctx):
+    return smart_impact(ctx)
+
+
+def smart_impact(ctx):
+    assets = ctx.minute_matrix("close").assets
+    assets = assets[~assets.str.endswith(".BJ")]
+    cubes = [ctx.prev_minute_cube(SI_WINDOW - 1, c, assets) for c in ("close", "vol", "amount")]
+    if int(cubes[0].available.sum()) + 1 < SI_MIN_DAYS:          # 1min 起点附近历史不够
+        return None
+    today = [ctx.minute_matrix(c).align(assets).astype("float32") for c in ("close", "vol", "amount")]
+    hist = ctx.prev_daily(SI_WINDOW - 1, ("adj_factor",), max_days=SI_WINDOW - 1)
+    hist = (hist.pivot(index="date", columns=ctx.asset_col, values="adj_factor")
+            .reindex(index=pd.to_datetime(list(cubes[0].days)), columns=assets))
+    af = np.vstack([hist.to_numpy("float64"), ctx.adj_factor().reindex(assets).to_numpy("float64")])
+    out = np.full(len(assets), np.nan)
+    for lo in range(0, len(assets), _SI_CHUNK):                  # 分块拼当日, 少占内存
+        k = slice(lo, lo + _SI_CHUNK)
+        x = [np.concatenate([c.values[:, k], t[None, k]]) for c, t in zip(cubes, today)]
+        out[k] = _smart_impact_kernel(*x, np.ascontiguousarray(af[:, k]), SI_MIN_DAYS, SI_SHARE, SI_SIDE, SI_MIN_MINUTES)
+    return pd.Series(out, index=assets).dropna()
+
+
+# ---------------------------------------------------------------------------
+#  申万一级行业残差路径形状 ER_ind / CQ_ind (research/deep_factor 方向 2, 2026-12-03 入库)
+#  r_i,t   = ln C_t − ln C_{t−1}, 槽 0..240 (09:30 竞价 bar 记 0; 非有限值记 0)
+#  r_ind,t = 所属申万一级行业 (前一有日线日流通市值加权, 成分 = 当日 241 根齐全且有成交的非北交所票, 含本票) 的分钟收益;
+#            当日无申万分类的票用全市场同口径加权收益
+#  P       = cumsum(r_i − r_ind), P_0 = 0
+#  ER_ind  = |P_240| / Σ|ΔP|  (相对行业的日内走势有多 "单边"; 配方取 20 日均值 ER_ind_ma20, 负向)
+#  CQ_ind  = mean(P_t <= P_240) (行业残差路径上的收盘分位, 日值即用, 负向, 寿命一两天)
+#  全天价格不动 (一字板) 的票不出值; 北交所 / 当日 bar 不足 241 根不出值。
+#  研究: research/deep_factor (README §3), 与研究面板对账见 audit_ingest.py
+# ---------------------------------------------------------------------------
+RP_SLOTS, RP_MV_LOOKBACK = 241, 20
+
+
+def resid_path_ind(bars, ctx) -> Optional[pd.DataFrame]:
+    """当天的行业残差路径统计 [ER_ind, CQ_ind] (index=asset), 同一天两个指标共用 ctx.cache。"""
+    key = ("resid_path_ind",)
+    if key in ctx.cache:
+        return ctx.cache[key]
+    from quantlib.data.base.membership import load_sw_industry
+
+    a, tcol = ctx.asset_col, ctx.time_col
+    d = bars.loc[(bars[tcol] <= "15:00") & ~bars[a].str.endswith(".BJ"), [a, tcol, "close", "vol"]]
+    d = d[d.groupby(a, sort=False)[tcol].transform("size") == RP_SLOTS].sort_values([a, tcol], kind="stable")
+    n = len(d) // RP_SLOTS
+    if n == 0:
+        ctx.cache[key] = None
+        return None
+    C = d["close"].to_numpy("float64").reshape(n, RP_SLOTS)
+    V = d["vol"].to_numpy("float64").reshape(n, RP_SLOTS)
+    assets = pd.Index(d[a].to_numpy()[::RP_SLOTS])
+    keep = V.sum(1) > 0
+    C, assets = C[keep], assets[keep]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        lc = np.log(np.where(C > 0, C, np.nan))
+        r = np.zeros_like(lc)
+        r[:, 1:] = np.diff(lc, axis=1)
+    r[~np.isfinite(r)] = 0.0
+
+    prev = ctx.prev_daily(1, ("circ_mv",), max_days=RP_MV_LOOKBACK)
+    w = prev.set_index(a)["circ_mv"].reindex(assets).to_numpy("float64")
+    w = np.where(np.isfinite(w) & (w > 0), w, 0.0)
+    rm = (w @ r) / w.sum()
+    if ("sw_l1",) not in ctx.cache:                              # 测试可预先放入 index=asset 的 Series
+        sw = load_sw_industry(ctx.date, ctx.date, label="code")
+        ctx.cache[("sw_l1",)] = sw.set_index("asset")["sw_l1"].astype(object)
+    cats = pd.Categorical(ctx.cache[("sw_l1",)].reindex(assets))
+    k = cats.codes
+    ok = k >= 0
+    oh = np.zeros((len(assets), max(len(cats.categories), 1)))
+    oh[np.flatnonzero(ok), k[ok]] = w[ok]
+    den = oh.sum(0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rk = (oh.T @ r) / np.where(den > 0, den, np.nan)[:, None]
+    rind = np.where(ok[:, None], rk[np.maximum(k, 0)], rm[None, :])
+    rind = np.where(np.isfinite(rind), rind, rm[None, :])
+
+    P = np.cumsum(r - rind, axis=1)
+    P[:, 0] = 0.0
+    end = P[:, -1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        absum = np.abs(np.diff(P, axis=1)).sum(1)
+        er = np.abs(end) / np.where(absum > 0, absum, np.nan)
+        cq = np.where(absum > 0, (P <= end[:, None] + 1e-12).mean(1), np.nan)
+    flat = np.abs(r[:, 1:]).sum(1) == 0
+    er[flat], cq[flat] = np.nan, np.nan
+    out = pd.DataFrame({"ER_ind": er, "CQ_ind": cq}, index=assets)
+    ctx.cache[key] = out
+    return out
+
+
+def _resid_path_col(bars, ctx, col):
+    out = resid_path_ind(bars, ctx)
+    return None if out is None else out[col].dropna()
+
+
+@FactorRegistry.register(FactorMeta(
+    name="ER_ind", version="1.0", source=SOURCE_1MIN,
+    dependencies=["close", "vol", "adj_bar:circ_mv", "sw_industry:l1"], lookback=0,
+    description="申万一级行业残差路径效率: |日内行业残差累计收益| / Σ|分钟行业残差收益| (行业 = 前一日流通市值加权分钟收益); "
+                "非北交所; 一字板空; 配方取 20 日均值 (ER_ind_ma20), 负向",
+    tags=["intraday", "shape", "residual"],
+))
+def _f_ER_ind(bars, ctx):
+    return _resid_path_col(bars, ctx, "ER_ind")
+
+
+@FactorRegistry.register(FactorMeta(
+    name="CQ_ind", version="1.0", source=SOURCE_1MIN,
+    dependencies=["close", "vol", "adj_bar:circ_mv", "sw_industry:l1"], lookback=0,
+    description="申万一级行业残差路径的收盘分位: mean(P_t <= P_收盘), P = 个股减行业分钟收益的累计; 非北交所; 一字板空; 负向, 1~5 日",
+    tags=["intraday", "shape", "residual"],
+))
+def _f_CQ_ind(bars, ctx):
+    return _resid_path_col(bars, ctx, "CQ_ind")
+
+
+# =============================================================================
+#  日内分钟离散度 (research/hf_volvol, 2026-12-09 入库): 日频 HFVV_VOL_20 / HFVV_AMP_20 (factors_daily) 对它们取 20 日变异系数
+# =============================================================================
+# 只用非 BJ、当天 241 根 bar 齐全、09:31~15:00 有成交的票; 用 09:31~11:30 + 13:01~15:00 共 240 根 (不含 09:30 竞价 bar), std 取 ddof=1:
+#   intraday_vol_sd  1min 成交量的标准差 ÷ 当日 adj_factor (复权量, 送转前后可比; 单位 = 手 / 后复权因子)
+#   intraday_amp_sd  分钟振幅 (high − low) / 上一分钟 close 的标准差
+def minute_dispersion(ctx) -> pd.DataFrame:
+    key = ("minute_dispersion",)
+    if key in ctx.cache:
+        return ctx.cache[key]
+    assets = ctx.minute_matrix("close").assets
+    C, H, L, V = (ctx.minute_matrix(c).align(assets).astype("float64") for c in ("close", "high", "low", "vol"))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        amp = (H[:, 1:] - L[:, 1:]) / C[:, :-1]
+        V = V[:, 1:]
+        ok = (~assets.str.endswith(".BJ") & np.isfinite(C).all(1) & np.isfinite(V).all(1) & (V.sum(1) > 0))
+        vsd = V.std(1, ddof=1) / ctx.adj_factor().reindex(assets).to_numpy("float64")
+        asd = np.where(np.isfinite(amp).all(1), amp.std(1, ddof=1), np.nan)
+    out = pd.DataFrame({"intraday_vol_sd": vsd, "intraday_amp_sd": asd}, index=pd.Index(assets, name=ctx.asset_col))[ok]
+    out = out.replace([np.inf, -np.inf], np.nan)
+    ctx.cache[key] = out
+    return out
+
+
+@FactorRegistry.register(FactorMeta(
+    name="intraday_vol_sd", version="1.0", source=SOURCE_1MIN,
+    dependencies=["close", "high", "low", "vol", "adj_factor"], lookback=0,
+    description="当日 240 根 1min (不含 09:30 竞价) 成交量的标准差 ÷ adj_factor (复权量); 非 BJ",
+    tags=["intraday", "volume"],
+))
+def _f_intraday_vol_sd(bars, ctx):
+    return minute_dispersion(ctx)["intraday_vol_sd"].dropna()
+
+
+@FactorRegistry.register(FactorMeta(
+    name="intraday_amp_sd", version="1.0", source=SOURCE_1MIN,
+    dependencies=["close", "high", "low", "vol", "adj_factor"], lookback=0,
+    description="当日 240 根 1min (不含 09:30 竞价) 分钟振幅 (high−low)/上一分钟 close 的标准差; 非 BJ",
+    tags=["intraday", "volatility"],
+))
+def _f_intraday_amp_sd(bars, ctx):
+    return minute_dispersion(ctx)["intraday_amp_sd"].dropna()

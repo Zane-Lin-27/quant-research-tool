@@ -26,6 +26,10 @@
     execution="vwap2vwap"       均价买、均价卖
     execution="open2close"      开盘买、收盘卖
     execution="close2close_t1"  收盘买、收盘卖
+    execution="p1000" / "p1130" 10:00 / 11:30 点价买卖 (上午时点价在 dataset/base/intraday_px, 2012 起)
+    execution="v1000" / "v1130" 开盘到 10:00 / 11:30 的均价买卖
+    execution="open2p1000" 等   开盘买、上午卖 —— 与 open2close 一样, 调仓日卖票的钱回来之前就买了新票,
+                                敞口 1+换手, 引擎会警告 (见 _warn_unfunded)
 
 可交易性: 一列 delete_flag + 一份从 bar 数据自动推出来的交易日历
 --------------------------------------------------------------
@@ -125,12 +129,13 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 
+from quantlib.config import COST_SIDE
 from quantlib.backtest.signal_generator import SignalGenerator, roll_target_list
 from quantlib.backtest.analytics import PerformanceAnalytics
 from quantlib.backtest.visualization import (
     plot_portfolio_performance, plot_monthly_heatmap, plot_holding_stats, plot_turnover,
 )
-from quantlib.data.labels import EXECUTIONS, ExecutionSpec, execution_returns
+from quantlib.data.labels import EXECUTIONS, ExecutionSpec, execution_returns, intraday_pos
 
 ENTRY_RET = "entry_ret"
 EXIT_RET = "exit_ret"
@@ -140,6 +145,23 @@ __all__ = [
     "build_backtest_panel", "add_execution_returns", "mark_halts",
     "factor_backtest", "model_backtest", "compare_executions",
 ]
+
+def _warn_unfunded(spec: ExecutionSpec) -> None:
+    """卖出价在日内晚于买入价 (open2close / open2p1000 ...) 时提醒: 调仓日的钱不够用.
+
+    调仓日新票按建仓价记 entry_ret、旧票按平仓价记 exit_ret, 两段在 [建仓时点, 平仓时点] 重叠:
+    卖票的钱还没回来就已经买了新票, 这段时间组合敞口是 1 + 换手, 高换手组合超额会虚增。
+    同一时点买卖 (open2open / p1000 / v1130 ...) 没有这个问题。
+    """
+    gap = intraday_pos(spec.exit_price) - intraday_pos(spec.entry_price)
+    if gap > 0:
+        warnings.warn(
+            f"[portfolio] execution={spec.name}: 平仓价 {spec.exit_price} 在日内晚于建仓价 {spec.entry_price}, "
+            f"调仓日有约 {gap:.0%} 个交易日的时间新旧持仓同时在场 (敞口 1+换手, 卖票的钱还没回来), "
+            f"换手越高超额虚增越多。组合回测建议用同一时点买卖的口径 (open2open / p1000 / p1130 / v1000 / v1130)。",
+            UserWarning, stacklevel=3,
+        )
+
 
 def add_execution_returns(
     data: pd.DataFrame,
@@ -294,7 +316,9 @@ def build_backtest_panel(
         )
 
     # amount 一直带上: 有些数据源会给停牌日补一行零成交量, 靠它才认得出来
+    spec = ExecutionSpec.parse(execution)
     cols = ["adj_open", "adj_high", "adj_low", "adj_close", "adj_vwap", "amount"]
+    cols += [c for c in spec.price_cols() if c not in cols]      # 上午时点价 (adj_p1000 等) 从 intraday_px 读
     px = load_adj_bar(start_date, end_date, assets=assets, columns=cols)
     names = list(factors)
     if apply_delete_flag and "delete_flag" not in names:
@@ -423,7 +447,7 @@ class PortfolioBacktestEngine:
               只挡新建仓与加仓, 不挡离场
             - rank_col 指定的列: 信号强度排名 (数值越小越优先, 仅信号模式使用)
             停牌**不需要**任何列: 面板里没有 (票, 日) 这一行就是当日不可成交。
-        commission: [买入成本, 卖出成本]
+        commission: [买入成本, 卖出成本], 默认 [COST_SIDE, COST_SIDE] (quantlib.config, 双边万2.5)
         slippage: 滑点 (单边)
         delete_col: 不可买入标记列名 (值为 1 = 当日不得新建仓/加仓, 但可以卖出)。
             dataset/base/delete_flag 就是这个口径 —— ST / 停牌过 60 天内 /
@@ -469,6 +493,7 @@ class PortfolioBacktestEngine:
                  halt_col: Optional[str] = None):
 
         self.spec = ExecutionSpec.parse(execution)
+        _warn_unfunded(self.spec)
         self.strict = strict
         if halt_col is not None:
             warnings.warn(
@@ -500,7 +525,7 @@ class PortfolioBacktestEngine:
         self.RETURN_COLS = ["ret", ENTRY_RET, EXIT_RET, "intradaily_ret", "overnight_ret"]
 
         if commission is None:
-            commission = [0.0005, 0.0005]
+            commission = [COST_SIDE, COST_SIDE]
 
         # 验证必要列
         for col in self.REQUIRED_COLS:
@@ -1499,7 +1524,7 @@ def factor_backtest(data: pd.DataFrame,
     """
 
     if commission is None:
-        commission = [0.0005, 0.0005]
+        commission = [COST_SIDE, COST_SIDE]
 
     # 生成信号
     data_with_signal = SignalGenerator.topk_signal(
@@ -1574,7 +1599,7 @@ def model_backtest(data: pd.DataFrame,
         BacktestResult
     """
     if commission is None:
-        commission = [0.0005, 0.0005]
+        commission = [COST_SIDE, COST_SIDE]
 
     engine = PortfolioBacktestEngine(
         data, commission=commission, slippage=slippage,

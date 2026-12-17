@@ -42,12 +42,13 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from quantlib.data.paths import ADJ_BAR_DIR, SHARD_SUFFIX, day_bounds, day_key, factor_root_for, is_flat_layout
+from quantlib.data.paths import ADJ_BAR_DIR, INTRADAY_PX_DIR, SHARD_SUFFIX, day_bounds, day_key, factor_root_for, is_flat_layout
 
 __all__ = [
     "MANIFEST_NAME", "DATA_DIRNAME",
     "SHARD_SUFFIX", "DEFAULT_VALUE_DTYPE", "DEFAULT_ASSET_COL", "DEFAULT_DATE_COL",
     "ADJ_BAR_COLUMNS", "ADJ_BAR_DTYPES", "ADJ_BAR_INFO_COLS", "ADJ_BAR_PRICE_COLS", "ADJ_BAR_RAW_COLS",
+    "INTRADAY_PX_COLS", "INTRADAY_PX_DTYPES", "INTRADAY_ADJ_COLS", "intraday_px_store",
     "DEFAULT_READ_WORKERS", "PARALLEL_READ_THRESHOLD",
     "ShardedStore", "FactorStore", "PanelStore", "adj_bar_store",
     "atomic_write_parquet", "atomic_write_json",
@@ -88,6 +89,16 @@ ADJ_BAR_DTYPES = {
     "ps_ttm": "float32",
     "circ_mv": "float64",      # 万元, 量级到 1e8, float32 精度不够
 }
+
+# ---- 上午执行时点价 (intraday_px, 由 1min 派生, 见 quantlib.data.base.intraday_px) ----
+# 存**不复权**价: adj_factor 只有 adj_bar 一份, 断点修补只改 adj_bar, 这里读时现乘就永远一致。
+#   p1000 / p1130  10:00 / 11:30 那根 1min bar 的收盘价 (bar 按结束时刻标记)
+#   v1000 / v1130  09:30 (含竞价那根) 到 10:00 / 11:30 的成交均价 = Σamount / Σvol
+#   l1000 / l1130  同一窗口内的最低价 (按均价买入时判断"整段封涨停买不进")
+INTRADAY_PX_COLS = ["p1000", "p1130", "v1000", "v1130", "l1000", "l1130"]
+INTRADAY_PX_DTYPES = {c: "float32" for c in INTRADAY_PX_COLS}
+# load_adj_bar 认的复权列名 → intraday_px 的原始列
+INTRADAY_ADJ_COLS = {f"adj_{c}": c for c in INTRADAY_PX_COLS}
 
 # 并行读取分片时的默认线程数上限. pd.read_parquet(pyarrow) 会释放 GIL,
 # 线程池对 I/O + 解压 + 反序列化都能提速. SSD 上 8~16 是甜点区.
@@ -675,3 +686,9 @@ def adj_bar_store(
         dtypes=ADJ_BAR_DTYPES,
         name="adj_bar",
     )
+
+
+def intraday_px_store(data_dir: str = INTRADAY_PX_DIR) -> PanelStore:
+    """上午执行时点价 (不复权) 的标准 PanelStore, 读写共用."""
+    return PanelStore(data_dir=data_dir, columns=list(INTRADAY_PX_COLS),
+                      dtypes=INTRADAY_PX_DTYPES, name="intraday_px")

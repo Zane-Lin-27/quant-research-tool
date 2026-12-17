@@ -21,6 +21,15 @@ dataset/feature 存的是**指标** (与用途无关的个股日频原值)。一
     group                  按什么分组去均值: "sw_l1" (默认) / "sw_l2" / "sw_l3" / 自己登记的分组 (如股票聚类,
                            见本文件后半部分 register_group) / None 不分组
     controls               额外的回归变量 (指标名; "rank:<名>" 先取池内截面分位)
+    interact               交互: 源指标 (时序变换后) 的池内截面分位 × 每个伙伴指标的池内截面分位, 乘积再取一次池内分位
+                           (拉成均匀分布; 原值乘积右偏, 直接中性化会改变最高档), 再进入去极值 / 中性化;
+                           伙伴写指标名, 前缀 "-" = 先取负 (如 "-TURN_20" = 换手越低分位越高); 伙伴用原值, 不做时序变换。
+                           用于 "信号只在某种状态下才是信号" 的非线性 (线性 controls 控不掉), 例: 大单吸筹 × 低换手
+    blend                  等权合成: 源指标 (时序变换后) 与每个伙伴各自 池内分位 → 对 [lnmv] 与 group 中性化 (按本配方的
+                           neutralize_size / group, 不含 controls) → 标准化 (z), 再相加 (伙伴缺失记 0, 源缺失记 NaN), 和再进入
+                           去极值 / 中性化 / 标准化。伙伴写法同 interact ("-" 取负)。与 interact 的区别: 各成分先去掉市值行业再合成,
+                           适合成分本身和市值强相关的情形 (例: kpath_illiq 原始分位与市值高度相关, 乘积版的最高档几乎全是市值效应,
+                           research/quiet_small/s0/recipe_check.py: 小票池 Top-50 样本外 +2.9% vs 相加 +6.3%)。不能与 interact 同时用
     standardize            zscore / rank / rank_gauss / none
 临时想整批换一种口径看看, 不用改目录: build_panel(..., overrides={"group": "sw_l3"})。
 
@@ -134,6 +143,8 @@ class FactorRecipe:
     group: Optional[str] = "sw_l1"          # 中性化的分组: 分组名 (见下方 register_group: sw_l1 / sw_l2 / sw_l3 /
                                             # 登记的自定义分组, 逐日取值); None = 不做分组中性化
     controls: Tuple[str, ...] = ()          # 额外的中性化变量: 指标名, "rank:<名>" = 先取池内截面分位
+    interact: Tuple[str, ...] = ()          # 交互伙伴: 指标名 ("-" 前缀取负); 源分位 × 伙伴分位 (池内), 见模块头
+    blend: Tuple[str, ...] = ()             # 等权合成伙伴: 各成分先分位 + 市值行业中性化 + z, 再相加, 见模块头
     standardize: str = "zscore"             # zscore | rank | rank_gauss | none
     min_count: int = 100                    # 当日池内有效样本不足则整天作废
     # ---- 元信息 ----
@@ -154,6 +165,10 @@ class FactorRecipe:
         if self.sign not in (-1, 0, 1):
             raise ValueError(f"{self.name}: sign 只能是 -1 / 0 / 1")
         object.__setattr__(self, "controls", tuple(self.controls))
+        object.__setattr__(self, "interact", tuple(self.interact))
+        object.__setattr__(self, "blend", tuple(self.blend))
+        if self.interact and self.blend:
+            raise ValueError(f"{self.name}: interact 与 blend 不能同时用")
 
     # ---- 计算口径 ----
     def processing(self) -> dict:
@@ -161,6 +176,14 @@ class FactorRecipe:
         for k in _META_FIELDS:
             d.pop(k)
         d["controls"] = list(self.controls)
+        if self.interact:                   # 空的不进指纹: 加这个字段之前的配方键 (和已有缓存) 不变
+            d["interact"] = list(self.interact)
+        else:
+            d.pop("interact")
+        if self.blend:                      # 同上: 空的不进指纹
+            d["blend"] = list(self.blend)
+        else:
+            d.pop("blend")
         return d
 
     def key(self) -> str:
@@ -169,14 +192,14 @@ class FactorRecipe:
 
     def inputs(self) -> List[str]:
         """用到的指标名 (source + controls), 用来查版本。"""
-        return [self.source] + [c.split(":", 1)[-1] for c in self.controls]
+        return [self.source] + [c.split(":", 1)[-1] for c in self.controls] + [p.lstrip("-") for p in self.interact + self.blend]
 
     def lookback(self) -> int:
         """时序变换需要往前多读的行数。"""
         return sum(n + (1 if op == "tsz" else 0) for op, n in parse_transform(self.transform))
 
     def to_dict(self) -> dict:
-        return {**asdict(self), "controls": list(self.controls)}
+        return {**asdict(self), "controls": list(self.controls), "interact": list(self.interact), "blend": list(self.blend)}
 
 
 # =============================================================================

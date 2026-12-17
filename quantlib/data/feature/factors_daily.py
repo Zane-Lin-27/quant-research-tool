@@ -90,6 +90,41 @@ def _f_RANGE_250(dataset, op):
     return op.TS_MAX("adj_high", 250) / op.TS_MIN("adj_low", 250)
 
 
+# 离 20 日高点的 ATR 距离 (2026-12-07, research/dip_swing): 只用有成交的行 (停牌日不占行), 非北交所。
+#   HH20 = 过去 20 行 (含当日) 最高价, 满 20 行才有值; ATR14 = 14 行 TR 均值 (≥10 行), TR 的前收 = 上一有成交行收盘。
+#   主要用法是阈值: < 0.5 (贴着 20 日新高, 约占全A 7.5%) 之后跑输 —— 全控 (ROC_5/20, REV_daily_10, MAX_20, intraday_max10,
+#   TURN_20, RV_intraday + 市值行业) 后 t+1 开盘买 5D −61~−76bp / 20D −88~−112bp (t −8~−12, IS/OOS 一致);
+#   集中在热门 / 高换手票, quiet_small (冷门稳步) 名单内不跑输, 当它的进场否决无增量。
+DDATR_HH, DDATR_ATR, DDATR_ATR_MIN = 20, 14, 10
+
+
+@FactorRegistry.register(FactorMeta(
+    name="DD_ATR_20", version="1.0",
+    dependencies=["adj_high", "adj_low", "adj_close", "vol"], lookback=60,
+    description="(过去 20 个有成交行的最高价 − 收盘) / ATR14 (只用有成交行, TR 前收 = 上一有成交行收盘), >= 0; 非北交所; "
+                "< 0.5 = 贴着 20 日新高, 之后跑输 (research/dip_swing)",
+    tags=["momentum", "technical"],
+))
+def _f_DD_ATR_20(dataset, op):
+    ok = _traded_main(dataset)
+    h = dataset["adj_high"].to_numpy(dtype=float)[ok]
+    l = dataset["adj_low"].to_numpy(dtype=float)[ok]
+    c = dataset["adj_close"].to_numpy(dtype=float)[ok]
+    key = pd.factorize(dataset["asset"].to_numpy()[ok])[0]
+    first = np.r_[True, key[1:] != key[:-1]]
+    pc = np.r_[np.nan, c[:-1]]
+    pc[first] = np.nan
+    tr = np.fmax(h, pc) - np.fmin(l, pc)
+    g = pd.Series(key)
+    hh = pd.Series(h).groupby(g).rolling(DDATR_HH, min_periods=DDATR_HH).max().reset_index(level=0, drop=True).sort_index()
+    atr = pd.Series(tr).groupby(g).rolling(DDATR_ATR, min_periods=DDATR_ATR_MIN).mean().reset_index(level=0, drop=True).sort_index()
+    v = ((hh.to_numpy() - c) / atr.to_numpy())
+    v[~(atr.to_numpy() > 0)] = np.nan
+    out = np.full(len(dataset), np.nan)
+    out[ok] = v
+    return out
+
+
 @FactorRegistry.register(FactorMeta(
     name="RSRS_20", version="1.0",
     dependencies=["adj_low", "adj_high"], lookback=40,
@@ -530,3 +565,309 @@ def _f_JF20(dataset, op):
 ))
 def _f_JUMP_VOLCONC_20(dataset, op):
     return _jump_factor(dataset, op, "jump_avj_first", "median", 3)
+
+
+# ---- 日内 5 分钟上跳累加 (research/jump_mom, 2026-12-05) ----
+# JU_20 = 过去 20 个交易日 (含当日; 交易日 × 资产 宽表, 停牌 / 缺 1min 日为空) jump_up_5m 之和, 有值 ≥ 15 天; 非北交所。
+# 负向: 日内被跳跃式拉起的票之后跑输 (追热度 / 彩票)。全A 20D IC 只控市值+申万一级 IS −0.108 / OOS −0.082 (t −11.9);
+# 再控 换手/RV/ROC_20/kpath/筹码宽度/XUPR_120/SER_10/MAX_20/隔夜/JF20/intraday_max10 后 OOS −0.017 (t −7.1)。
+JU_WINDOW, JU_MIN = 20, 15
+
+
+def _ju_factor(dataset, inputs: pd.DataFrame = None):
+    """inputs: [asset, date, jump_up_5m] (测试时传入; 默认读库, attrs["end"] = 输入覆盖期末)。"""
+    if inputs is None:
+        from quantlib.data.store.readers import load_factor
+        d = pd.to_datetime(dataset["date"])
+        inputs = load_factor("jump_up_5m", d.min().strftime("%Y%m%d"), d.max().strftime("%Y%m%d"))
+        inputs.attrs["end"] = inputs["date"].max() if len(inputs) else None
+    keys = pd.DataFrame({"asset": dataset["asset"].to_numpy(), "date": pd.to_datetime(dataset["date"]).to_numpy()})
+    inp = inputs[["asset", "date", "jump_up_5m"]].copy()
+    inp["date"] = pd.to_datetime(inp["date"])
+    v = keys.merge(inp, on=["asset", "date"], how="left")["jump_up_5m"].to_numpy(dtype=float)
+    W, rows, cols = _grid(dataset, {"v": v}, np.isfinite(v))
+    s = W["v"].rolling(JU_WINDOW, min_periods=JU_MIN).sum().to_numpy()
+    out = s[rows, cols]
+    end = inputs.attrs.get("end")
+    if end is not None:
+        out[keys["date"].to_numpy() > np.datetime64(pd.Timestamp(end))] = np.nan
+    return out
+
+
+@FactorRegistry.register(FactorMeta(
+    name="JU_20", version="1.0",
+    dependencies=["feature:jump_up_5m"], lookback=2 * JU_WINDOW + 10,
+    description="日内上跳累加: 过去 20 个交易日 jump_up_5m (5 分钟超额上跳收益) 之和, 有值 ≥15 天; 越高后续越弱",
+    tags=["intraday", "jump"],
+))
+def _f_JU_20(dataset, op):
+    return _ju_factor(dataset)
+
+
+# ---- 市场是否买账 (research/deep_factor 方向 6, 2026-12-03 入库) ----
+# 截面口径: 当日有成交 (vol > 0) 的非北交所票; 窗口按交易日 (面板铺成 交易日 × 资产 宽表, 停牌日为空)。北交所不出值。
+#   ACC_cond_20  20 日内 放量日平均超额 − 缩量日平均超额
+#                放量日 = s_t > 0, s_t = ln 换手_t − 前 20 个交易日 ln 换手均值 (有效 ≥ 15, 自由流通换手 turnover_rate_f)
+#                超额 = 当日收益 − 当日截面中位数; 放量 / 缩量日各至少 3 天
+#                负向: 同样的涨幅, 越集中在放量日 (靠关注推上去) 后续越弱。全A 20D IC 市值行业 −0.074, 加控 5 因子与量价相关类后 −0.019 (t −9.8),
+#                11/11 年同号; alpha 主要在空头端 (D10 −13%/年)
+#   FACC_corr_20 20 日 corr(当日大单净流入率截面秩, 当日收益截面秩), 有效 ≥ 15 天
+#                大单净流入率 = (大单+特大单 买 − 卖金额) / (全部档 买+卖 金额 / 2), moneyflow
+#                负向: 价格越是跟着大单走后续越弱。全A 20D IC 市值行业 −0.059, 全控 + 5 因子 −0.012 (t −5.1)
+ACC_WINDOW, ACC_SURP_WINDOW, ACC_SURP_MIN, ACC_MIN_SIDE = 20, 20, 15, 3
+FACC_WINDOW, FACC_MIN = 20, 15
+
+
+def _grid(dataset, values: dict, valid: np.ndarray):
+    """长表 → 交易日 × 资产 宽表 (只放 valid 行); 返回 (宽表 dict, rows, cols)。"""
+    rows, days = pd.factorize(pd.to_datetime(dataset["date"]), sort=True)
+    cols, assets = pd.factorize(dataset["asset"])
+    out = {}
+    for k, v in values.items():
+        w = np.full((len(days), len(assets)), np.nan)
+        w[rows[valid], cols[valid]] = np.asarray(v, dtype=float)[valid]
+        out[k] = pd.DataFrame(w)
+    return out, rows, cols
+
+
+def _traded_main(dataset) -> np.ndarray:
+    vol = dataset["vol"].to_numpy(dtype=float)
+    return (vol > 0) & ~dataset["asset"].astype(str).str.endswith(".BJ").to_numpy()
+
+
+@FactorRegistry.register(FactorMeta(
+    name="ACC_cond_20", version="1.0",
+    dependencies=["adj_close", "adj_pre_close", "vol", "turnover_rate_f"], lookback=ACC_WINDOW + ACC_SURP_WINDOW + 20,
+    description="放量日平均超额 − 缩量日平均超额 (20 交易日; 放量 = ln 换手高于前 20 日均值; 超额 = 收益 − 截面中位数; 两侧各 ≥3 天); "
+                "非北交所; 负向",
+    tags=["price_volume", "acceptance"],
+))
+def _f_ACC_cond_20(dataset, op):
+    ok = _traded_main(dataset)
+    ret = dataset["adj_close"].to_numpy(dtype=float) / dataset["adj_pre_close"].to_numpy(dtype=float) - 1
+    ok &= np.isfinite(ret)
+    turn = dataset["turnover_rate_f"].to_numpy(dtype=float)
+    W, rows, cols = _grid(dataset, {"ret": ret, "turn": np.where(turn > 0, turn, np.nan)}, ok)
+    r = W["ret"]
+    traded = r.notna()
+    lt = np.log(W["turn"])
+    s = (lt - lt.shift(1).rolling(ACC_SURP_WINDOW, min_periods=ACC_SURP_MIN).mean()).where(traded)
+    x = r.sub(r.median(axis=1), axis=0)
+    hi, lo = s > 0, s <= 0
+    nh, nl = hi.astype(float).rolling(ACC_WINDOW).sum(), lo.astype(float).rolling(ACC_WINDOW).sum()
+    mh = x.where(hi, 0).rolling(ACC_WINDOW).sum() / nh
+    ml = x.where(lo, 0).rolling(ACC_WINDOW).sum() / nl
+    v = (mh - ml).where((nh >= ACC_MIN_SIDE) & (nl >= ACC_MIN_SIDE) & traded).to_numpy()
+    return np.where(ok, v[rows, cols], np.nan)
+
+
+def _load_big_net(dataset) -> pd.DataFrame:
+    """moneyflow → [asset, date, nb]。"""
+    from quantlib.data.paths import MONEYFLOW_DIR
+    from quantlib.data.store.readers import load_shards
+
+    d = pd.to_datetime(dataset["date"])
+    mf = load_shards(MONEYFLOW_DIR, d.min().strftime("%Y%m%d"), d.max().strftime("%Y%m%d"))
+    side = lambda s, k: mf[f"{s}_{k}_amount"].astype(float)          # noqa: E731
+    tot = sum(side(s, k) for s in ("buy", "sell") for k in ("sm", "md", "lg", "elg"))
+    net = side("buy", "lg") + side("buy", "elg") - side("sell", "lg") - side("sell", "elg")
+    return pd.DataFrame({"asset": mf["asset"].to_numpy(), "date": pd.to_datetime(mf["date"]).to_numpy(),
+                         "nb": (net / (tot.where(tot > 0) / 2)).to_numpy()})
+
+
+def _facc(dataset, mf: pd.DataFrame) -> np.ndarray:
+    ok = _traded_main(dataset)
+    ret = dataset["adj_close"].to_numpy(dtype=float) / dataset["adj_pre_close"].to_numpy(dtype=float) - 1
+    ok &= np.isfinite(ret)
+    keys = pd.DataFrame({"asset": dataset["asset"].to_numpy(), "date": pd.to_datetime(dataset["date"]).to_numpy()})
+    nbv = keys.merge(mf[["asset", "date", "nb"]], on=["asset", "date"], how="left")["nb"].to_numpy(dtype=float)
+    W, rows, cols = _grid(dataset, {"ret": ret, "nb": nbv}, ok)
+    q = W["ret"].rank(axis=1, pct=True)
+    f = W["nb"].rank(axis=1, pct=True)
+    v = f.rolling(FACC_WINDOW, min_periods=FACC_MIN).corr(q).to_numpy()
+    return np.where(ok, v[rows, cols], np.nan)
+
+
+@FactorRegistry.register(FactorMeta(
+    name="FACC_corr_20", version="1.0",
+    dependencies=["adj_close", "adj_pre_close", "vol", "moneyflow"], lookback=FACC_WINDOW + 10,
+    description="20 交易日 corr(大单净流入率截面秩, 当日收益截面秩), 有效 ≥15 天; 大单净流入率 = (大单+特大单 买−卖) / (全部 买+卖 / 2); "
+                "非北交所; 负向 (价格越跟着大单走后续越弱)",
+    tags=["price_volume", "acceptance", "moneyflow"],
+))
+def _f_FACC_corr_20(dataset, op):
+    return _facc(dataset, _load_big_net(dataset))
+
+
+# ---- 按单子大小的资金流 (research/deep_factor 多头端第三轮, 2026-12-03 入库) ----
+#   MF_SM_20  小单 (tushare moneyflow 的 sm 档) 净流入率的 20 交易日均值 (有效 ≥ 15 天)
+#             净流入率 = (小单 买 − 卖金额) / (全部档 买+卖 金额 / 2); 截面口径同上 (当日有成交的非北交所票, 北交所不出值)
+#             负向 (小单净流出 = 散户在卖、大单在接, 后续强): 全A 只控市值行业最高档 (流出最多 10%) 20D +2.1%/年,
+#             再控 换手 / 波动 / ROC_20 / kpath / cyq_width_70 后 +6.2% (t 4.5), 中证1000 +6.9% (t 3.9); 5 因子前 30% 里再取前 1/3 扣费年化 +6.1% / +8.3%
+#   MF_LG_60  大单 (lg 档, 不含特大单 elg) 净流入率的 60 交易日均值 (有效 ≥ 45 天), 口径同 MF_SM_20 (2026-12-04 入库)
+#             单独用多头端一般 (全控后 +4.1% / +6.0%); 和低换手做交互 (配方 MF_LG_60_x_lowturn) 才是稳的多头端: 全控 D10 +6.4% (t 4.2) / +5.8% (t 3.3),
+#             2021 后扣费 +3.3% / +3.6%。研究 research/longside_pv
+MF_SM_WINDOW, MF_SM_MIN = 20, 15
+MF_LG_WINDOW, MF_LG_MIN = 60, 45
+
+
+def _load_sm_net(dataset, size: str = "sm") -> pd.DataFrame:
+    """moneyflow → [asset, date, <size>] (该档净流入率 = (买 − 卖) / (全部档 买+卖 / 2))。"""
+    from quantlib.data.paths import MONEYFLOW_DIR
+    from quantlib.data.store.readers import load_shards
+
+    d = pd.to_datetime(dataset["date"])
+    mf = load_shards(MONEYFLOW_DIR, d.min().strftime("%Y%m%d"), d.max().strftime("%Y%m%d"))
+    side = lambda s, k: mf[f"{s}_{k}_amount"].astype(float)          # noqa: E731
+    half = sum(side(s, k) for s in ("buy", "sell") for k in ("sm", "md", "lg", "elg")) / 2
+    return pd.DataFrame({"asset": mf["asset"].to_numpy(), "date": pd.to_datetime(mf["date"]).to_numpy(),
+                         size: ((side("buy", size) - side("sell", size)) / half.where(half > 0)).to_numpy()})
+
+
+def _mf_sm(dataset, mf: pd.DataFrame, size: str = "sm", window: int = MF_SM_WINDOW, min_periods: int = MF_SM_MIN) -> np.ndarray:
+    """某档净流入率在交易日网格上的 window 日均值 (当日有成交的非北交所票)。"""
+    ok = _traded_main(dataset)
+    keys = pd.DataFrame({"asset": dataset["asset"].to_numpy(), "date": pd.to_datetime(dataset["date"]).to_numpy()})
+    v = keys.merge(mf[["asset", "date", size]], on=["asset", "date"], how="left")[size].to_numpy(dtype=float)
+    W, rows, cols = _grid(dataset, {size: v}, ok)
+    m = W[size].rolling(window, min_periods=min_periods).mean().to_numpy()
+    return np.where(ok, m[rows, cols], np.nan)
+
+
+@FactorRegistry.register(FactorMeta(
+    name="MF_SM_20", version="1.0",
+    dependencies=["vol", "moneyflow"], lookback=MF_SM_WINDOW + 10,
+    description="小单净流入率 (小单 买−卖) / (全部档 买+卖 / 2) 的 20 交易日均值, 有效 ≥15 天; 非北交所; 负向 (小单净流出好)",
+    tags=["moneyflow", "order_size"],
+))
+def _f_MF_SM_20(dataset, op):
+    return _mf_sm(dataset, _load_sm_net(dataset))
+
+
+@FactorRegistry.register(FactorMeta(
+    name="MF_LG_60", version="1.0",
+    dependencies=["vol", "moneyflow"], lookback=MF_LG_WINDOW + 20,
+    description="大单 (lg 档, 不含特大单) 净流入率 (买−卖) / (全部档 买+卖 / 2) 的 60 交易日均值, 有效 ≥45 天; 非北交所; "
+                "正向, 主要用法是与低换手交互 (配方 MF_LG_60_x_lowturn)",
+    tags=["moneyflow", "order_size"],
+))
+def _f_MF_LG_60(dataset, op):
+    return _mf_sm(dataset, _load_sm_net(dataset, "lg"), "lg", MF_LG_WINDOW, MF_LG_MIN)
+
+
+# 20 行自由流通换手均值 (停牌日不占行, 有效 ≥ 10), 原值; 研究里的 TURN20 同口径。作控制变量 / 交互伙伴 (低换手 = "-TURN_20")
+TURN_WINDOW, TURN_MIN = 20, 10
+
+
+@FactorRegistry.register(FactorMeta(
+    name="TURN_20", version="1.0",
+    dependencies=["turnover_rate_f"], lookback=TURN_WINDOW + 5,
+    description="过去 20 行 (停牌日不占行) 自由流通换手率 turnover_rate_f 的均值 (%), 有效 ≥10 行",
+    tags=["liquidity", "turnover"],
+))
+def _f_TURN_20(dataset, op):
+    t = pd.Series(dataset["turnover_rate_f"].to_numpy(dtype=float))
+    return t.groupby(np.asarray(op._row_start)).transform(
+        lambda s: s.rolling(TURN_WINDOW, min_periods=TURN_MIN).mean()).to_numpy()
+
+
+# 20 行成交额均值 (千元, 原值; 配方里取 log)。成交额 ≈ 自由流通换手 × 流通市值 × 自由流通比例:
+# 控市值后 ≈ 换手 + 自由流通比例, 与 kpath_illiq 秩相关 −0.84。研究见 research/amt20 (研究口径 = ln 本值)
+AMT_WINDOW, AMT_MIN = 20, 15
+
+
+@FactorRegistry.register(FactorMeta(
+    name="AMT_20", version="1.0",
+    dependencies=["amount"], lookback=AMT_WINDOW + 5,
+    description="过去 20 行 (停牌日不占行) 成交额 amount 的均值 (千元), 只用成交额 > 0 的行, 有效 ≥15 行",
+    tags=["liquidity", "amount"],
+))
+def _f_AMT_20(dataset, op):
+    a = pd.Series(dataset["amount"].to_numpy(dtype=float))
+    a = a.where(a > 0)
+    return a.groupby(np.asarray(op._row_start)).transform(
+        lambda s: s.rolling(AMT_WINDOW, min_periods=AMT_MIN).mean()).to_numpy()
+
+
+# 自由流通比例 = 自由流通股 / 流通股 (ratio 原始层 free_share / float_share, 当日值); 低 = 大股东 / 锁定筹码多。
+# 研究见 research/amt20 (lnFF): 控市值行业 20D IC −0.030, 比例低的跑赢
+@FactorRegistry.register(FactorMeta(
+    name="FREE_FLOAT_RATIO", version="1.0",
+    dependencies=["free_share", "float_share"], lookback=1,
+    description="自由流通股本 / 流通股本 (当日值), 任一 ≤0 或缺失为空",
+    tags=["liquidity", "share_structure"],
+))
+def _f_FREE_FLOAT_RATIO(dataset, op):
+    fr = dataset["free_share"].astype(float)
+    fl = dataset["float_share"].astype(float)
+    return (fr / fl).where((fr > 0) & (fl > 0)).to_numpy()
+
+
+# ---- 跑赢市场的天数占比 (research/longside_apr 第七~九批, 2026-12-05 入库) ----
+#   XUPR_120  过去 120 个交易日里, 个股当日收益 > 全A (非北交所, 当日有成交) 等权日收益的天数 / 有效天数, 有效 ≥ 90 天
+#             (停牌日不计入分子分母, 但占日历格子: 窗口是市场的 120 个交易日, 不是该票的 120 行)
+#             单独做多是负的 (小票池 Top-50 20D 年化超额 −6.8%, 跑赢频率高 = 热动量, 小票里反转);
+#             控 多窗口涨幅 + 偏度 / MAX 后为正 (frog-in-the-pan: 同样超额, 小步连续的更可持续);
+#             主要用法是与 kpath_illiq (冷门) 做交互 (配方 kpath_x_XUPR_120): 小票池 Top-50 20D 扣费样本外超额 +6.3% (t 2.2), 全A +10.4% (t 4.0)
+XUPR_WINDOW, XUPR_MIN = 120, 90
+
+
+@FactorRegistry.register(FactorMeta(
+    name="XUPR_120", version="1.0",
+    dependencies=["adj_close", "adj_pre_close", "vol"], lookback=XUPR_WINDOW + 10,
+    description="过去 120 个交易日中, 个股日收益 > 全A (非北交所, 当日有成交) 等权日收益的天数占比, 有效 ≥90 天; 非北交所; "
+                "单独用反向/无效, 主要用法是与 kpath_illiq 交互 (配方 kpath_x_XUPR_120)",
+    tags=["momentum", "price_volume"],
+))
+def _f_XUPR_120(dataset, op):
+    ok = _traded_main(dataset)
+    ret = dataset["adj_close"].to_numpy(dtype=float) / dataset["adj_pre_close"].to_numpy(dtype=float) - 1
+    ok &= np.isfinite(ret)
+    W, rows, cols = _grid(dataset, {"ret": ret}, ok)
+    r = W["ret"]
+    x = r.sub(r.mean(axis=1), axis=0)
+    v = (x > 0).astype(float).where(x.notna()).rolling(XUPR_WINDOW, min_periods=XUPR_MIN).mean().to_numpy()
+    return np.where(ok, v[rows, cols], np.nan)
+
+
+# ---- 高频波动的波动 (research/hf_volvol, 2026-12-09 入库; 来源: 因子日历 "高频成交量波动") ----
+# 输入是 1min 日内日频量 intraday_vol_sd / intraday_amp_sd (σ_day, 定义见 factors_1min "日内分钟离散度"):
+#   HFVV_X_20 = std(过去 20 个交易日 σ_day) / mean(同窗口), ddof=1; 含当日, 交易日 × 资产 宽表 (停牌 / 缺 1min 日为空),
+#   有值 ≥ 15 天且当日有值; 非北交所。
+# 负向: σ_day 忽高忽低 = 交易节奏不稳 (个别天突发放量 / 振幅放大, 关注度冲击), 之后跑输; 收益大头在空头端。
+# 只控市值+申万一级 (全A 2016-01 .. 2026-11, open2open): VOL 20D IC −0.062 (t −17.7), AMP −0.069 (t −19.6), 11/11 年同号;
+# VOL 与日成交量 CV 秩相关 0.82 且包含它; 再控 日量CV/换手/RV/ROC_20/日收益波动/SKEW_VOL_20 后 VOL −0.020 (t −8.3), AMP −0.031 (t −12.5)。
+HFVV_WINDOW, HFVV_MIN = 20, 15
+HFVV_INPUTS = {"HFVV_VOL_20": "intraday_vol_sd", "HFVV_AMP_20": "intraday_amp_sd"}
+
+
+def _hfvv_factor(dataset, col: str, inputs: pd.DataFrame = None):
+    """inputs: [asset, date, col] (测试时传入; 默认读库, attrs["end"] = 输入覆盖期末)。"""
+    if inputs is None:
+        from quantlib.data.store.readers import load_factor
+        d = pd.to_datetime(dataset["date"])
+        inputs = load_factor(col, d.min().strftime("%Y%m%d"), d.max().strftime("%Y%m%d"))
+        inputs.attrs["end"] = inputs["date"].max() if len(inputs) else None
+    keys = pd.DataFrame({"asset": dataset["asset"].to_numpy(), "date": pd.to_datetime(dataset["date"]).to_numpy()})
+    inp = inputs[["asset", "date", col]].copy()
+    inp["date"] = pd.to_datetime(inp["date"])
+    v = keys.merge(inp, on=["asset", "date"], how="left")[col].to_numpy(dtype=float)
+    ok = np.isfinite(v) & ~keys["asset"].astype(str).str.endswith(".BJ").to_numpy()
+    W, rows, cols = _grid(dataset, {"v": v}, ok)
+    r = W["v"].rolling(HFVV_WINDOW, min_periods=HFVV_MIN)
+    cv = (r.std() / r.mean()).to_numpy()
+    out = np.where(ok, cv[rows, cols], np.nan)
+    end = inputs.attrs.get("end")
+    if end is not None:
+        out[keys["date"].to_numpy() > np.datetime64(pd.Timestamp(end))] = np.nan
+    return out
+
+
+for _n, _c in HFVV_INPUTS.items():
+    FactorRegistry.register(FactorMeta(
+        name=_n, version="1.0",
+        dependencies=[f"feature:{_c}"], lookback=2 * HFVV_WINDOW + 10,
+        description=f"高频波动的波动: 过去 20 个交易日 {_c} (当日 240 根 1min "
+                    f"{'复权成交量' if 'vol' in _c else '分钟振幅'} 的标准差) 的变异系数 std/mean, 有值 ≥15 天; 非 BJ; 负向",
+        tags=["intraday", "volume" if "vol" in _c else "volatility", "stability"],
+    ))((lambda c: (lambda dataset, op: _hfvv_factor(dataset, c)))(_c))
